@@ -1,0 +1,65 @@
+name: Publish verified Ottenheimer candidate datasets
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-data.yml', 'tools/verify_bundles.py']
+permissions:
+  contents: read
+  actions: read
+  pages: write
+  id-token: write
+concurrency:
+  group: ottenheimer-pages
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      MOUSE_BUILD: '48928763493'
+      RAT_BUILD: '48929010296'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Require both pinned conversion runs to succeed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run watch "$MOUSE_BUILD" --repo "$GITHUB_REPOSITORY" --interval 30 --exit-status
+          gh run watch "$RAT_BUILD" --repo "$GITHUB_REPOSITORY" --interval 30 --exit-status
+      - uses: actions/download-artifact@v4
+        with:
+          name: regenerated-mouse-vpviz-candidates
+          run-id: ${{ env.MOUSE_BUILD }}
+          github-token: ${{ github.token }}
+          path: incoming/mouse
+      - uses: actions/download-artifact@v4
+        with:
+          name: regenerated-rat-vpviz-candidates
+          run-id: ${{ env.RAT_BUILD }}
+          github-token: ${{ github.token }}
+          path: incoming/rat
+      - name: Install independent verifier dependency
+        run: python -m pip install 'numpy==2.2.6'
+      - name: Recheck all checksums, vectors, metadata and discovery summaries
+        run: python -u tools/verify_bundles.py --mouse incoming/mouse --rat incoming/rat --mouse-build "$MOUSE_BUILD" --rat-build "$RAT_BUILD"
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+  deploy:
+    needs: verify
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v4
+        id: deployment
