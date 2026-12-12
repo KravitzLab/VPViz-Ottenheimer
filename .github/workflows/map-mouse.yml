@@ -20,7 +20,7 @@ jobs:
     steps:
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: '3.11'
       - uses: actions/download-artifact@v4
         with:
           name: ottenheimer-vp-source-audit
@@ -30,6 +30,8 @@ jobs:
       - name: Install pinned Allen mapper
         run: |
           python -m pip install 'cell_type_mapper @ git+https://github.com/AllenInstitute/cell_type_mapper@v1.5.5' anndata pandas h5py
+          python -m pip check
+          python -c "from cell_type_mapper.cli.from_specified_markers import FromSpecifiedMarkersRunner; print('Mapper import passed')"
           python -m pip freeze > dependencies.txt
       - name: Download Allen whole mouse brain reference
         run: |
@@ -63,7 +65,7 @@ jobs:
           ix = np.concatenate([rng.choice(np.flatnonzero(a.obs['sample'].to_numpy()==s), 128, replace=False) for s in sorted(a.obs['sample'].unique())])
           a[np.sort(ix)].write_h5ad('pilot.h5ad', compression='gzip')
           a.write_h5ad('full.h5ad', compression='gzip')
-          Path('results/provenance.json').write_text(json.dumps({'status':'independently regenerated, NOT author annotations','source':'GSE262729','source_run':48922537048,'reference':'CCN20230722 / 20240831','mapper':'v1.5.5','method':'hierarchical, raw counts, 100 bootstrap iterations','qc':'count/mitochondrial candidate filter only; no author SOLO or ribosomal QC','n_candidates':a.n_obs,'reference_gene_id_overlap':overlap},indent=2))
+          Path('results/provenance.json').write_text(json.dumps({'status':'independently regenerated, NOT author annotations','source':'GSE262729','source_run':48922537048,'reference':'CCN20230722 / 20240831','mapper':'v1.5.5','method':'hierarchical, raw counts, 100 bootstrap iterations; supertype backfilled from cluster as in Allen WMB instructions','qc':'count/mitochondrial candidate filter only; no author SOLO or ribosomal QC','n_candidates':a.n_obs,'reference_gene_id_overlap':overlap},indent=2))
       - name: Map pilot then full mouse candidate dataset
         run: |
           set -euo pipefail
@@ -72,6 +74,7 @@ jobs:
               --query_path "$subset.h5ad" \
               --extended_result_path "results/$subset.json" \
               --csv_result_path "results/$subset.csv" \
+              --drop_level CCN20230722_SUPT \
               --cloud_safe False \
               --query_markers.serialized_lookup reference/mouse_markers_230821.json \
               --precomputed_stats.path reference/precomputed_stats_ABC_revision_230821.h5 \
