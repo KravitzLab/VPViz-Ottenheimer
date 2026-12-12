@@ -1,0 +1,122 @@
+name: Build verified regenerated rat candidate bundle
+on:
+  workflow_dispatch:
+    inputs:
+      mapping_run:
+        description: Successful rat MapMyCells workflow run
+        required: true
+        default: '48928801311'
+        type: string
+  push:
+    paths: ['.github/workflows/build-rat.yml', 'tools/prepare_rat.py']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ottenheimer-build-rat
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      MAPPING_RUN: ${{ inputs.mapping_run || '48928801311' }}
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      NUMBA_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Wait for validated rat mapping
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run watch "$MAPPING_RUN" --repo "$GITHUB_REPOSITORY" --interval 30 --exit-status
+      - uses: actions/download-artifact@v4
+        with:
+          name: ottenheimer-vp-source-audit
+          run-id: 48922537048
+          github-token: ${{ github.token }}
+          path: source
+      - uses: actions/download-artifact@v4
+        with:
+          name: regenerated-rat-mapmycells
+          run-id: ${{ env.MAPPING_RUN }}
+          github-token: ${{ github.token }}
+          path: mapping
+      - uses: actions/checkout@v4
+        with:
+          repository: KravitzLab/VPViz
+          ref: 5309329380338125790f829fc0ff65351d6b7e37
+          path: vpviz
+          persist-credentials: false
+      - name: Install recorded mapper environment and pinned embedding tools
+        run: |
+          python -m pip install -r mapping/dependencies.txt 'scikit-learn==1.6.1' 'umap-learn==0.5.7' 'numba==0.61.2' 'pynndescent==0.5.13'
+          python -m pip check
+          python -m pip freeze > conversion-dependencies.txt
+      - name: Convert native rat counts and verify annotations and count denominators
+        run: |
+          python -u tools/prepare_rat.py --source source --mapping mapping --mapping-run "$MAPPING_RUN"
+          cp conversion-dependencies.txt bundle/data/ottenheimer_rat/
+      - name: Independently decode all gene vectors and build discovery summaries
+        run: python -u vpviz/tools/prepare_discovery.py bundle/data/ottenheimer_rat
+      - name: Verify complete native rat bundle and size
+        shell: python
+        run: |
+          import hashlib, json, os
+          from pathlib import Path
+          root = Path('bundle/data/ottenheimer_rat')
+          d = json.loads((root/'index.json').read_text())
+          qc = json.loads((root/'qc.json').read_text())
+          discovery = json.loads((root/'discovery/index.json').read_text())
+          mapping = json.loads((root/'mapping-validation.json').read_text())
+          provenance = json.loads((root/'provenance.json').read_text())
+          examples = json.loads((root/'author-example-audit.json').read_text())
+          assert d['species']=='rat' and d['dataset_id']=='ottenheimer_rat' and d['study']=='Ottenheimer 2025'
+          assert d['encoding']=='u16-gzip' and len(d['cells'])==len(d['totals'])==25182
+          assert len(d['genes'])==len(d['gene_ids'])==len(d['gene_symbols'])==25627
+          assert len(set(d['genes']))==25627 and len(set(x.upper() for x in d['genes']))==25627
+          assert qc['genes_roundtrip_verified']==25627 and qc['total_umi']==sum(d['totals'])
+          assert qc['every_cell_total_verified'] is True and qc['native_and_query_totals_independently_verified'] is True
+          assert qc['query_total_umi']<qc['total_umi'] and qc['query_genes']==15392
+          assert mapping['barcodes']==25182 and mapping['hierarchy_consistency_verified'] is True
+          assert mapping['csv_json_source_barcode_match'] is True
+          assert discovery['genes']==d['genes'] and sum(c['n'] for c in discovery['clusters'])==25182
+          assert len(discovery['clusters'])==qc['subclass_groups']
+          assert len(list((root/'genes').glob('*.bin.gz')))==25627
+          assert all(c['study']=='Ottenheimer 2025' and c['region']=='VP' and c['qc_status']=='count_mt_candidate' for c in d['cells'])
+          assert {c['pool_id'] for c in d['cells']}=={'rat-VP-pooled'}
+          assert {c['library'] for c in d['cells']}=={'V1','V2'}
+          assert sum(c['is_neuronal'] for c in d['cells'])==qc['neuronal_nuclei']
+          assert examples['barcodes_and_samples_match']==5
+          assert provenance['gene_mapping']['verified_orthology'] is False
+          marker = {'schema':1,'publication_status':'Validated artifact; not published',
+                    'datasets':{'ottenheimer_rat':{'verified':True,'study':'Ottenheimer 2025','species':'rat','region':'VP',
+                    'source':'GSE262729','nuclei':25182,'genes':25627,'annotation_status':d['annotation_status'],
+                    'qc_scope':d['qc_scope'],'sample_pools':1,'technical_libraries':2,'total_umi':qc['total_umi'],
+                    'gene_mapping':'Exact symbol match to mouse reference; not verified orthology',
+                    'mapping_run':int(os.environ['MAPPING_RUN']),'pipeline_commit':os.environ['GITHUB_SHA']}}}
+          (root.parent/'version.json').write_text(json.dumps(marker,separators=(',',':')))
+          base = Path('bundle')
+          checksums=[]
+          for p in sorted(base.rglob('*')):
+              if p.is_file():
+                  with p.open('rb') as f:
+                      checksums.append(hashlib.file_digest(f,'sha256').hexdigest()+'  '+str(p.relative_to(base)))
+          (base/'checksums.sha256').write_text('\n'.join(checksums)+'\n')
+          size=sum(p.stat().st_size for p in base.rglob('*') if p.is_file())
+          assert size < 1000000000, f'Bundle too large: {size}'
+          print(json.dumps({'bundle_bytes':size,'nuclei':25182,'native_genes':25627,'neuron_candidates':qc['neuronal_nuclei'],
+                            'subclass_groups':qc['subclass_groups'],'native_total_umi':qc['total_umi'],
+                            'query_total_umi':qc['query_total_umi']},indent=2),flush=True)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: regenerated-rat-vpviz-candidates
+          path: bundle/
+          compression-level: 0
+          retention-days: 90
