@@ -8,7 +8,7 @@ permissions:
   actions: read
 concurrency:
   group: ottenheimer-map-mouse
-  cancel-in-progress: false
+  cancel-in-progress: true
 jobs:
   map:
     runs-on: ubuntu-24.04
@@ -65,7 +65,7 @@ jobs:
           ix = np.concatenate([rng.choice(np.flatnonzero(a.obs['sample'].to_numpy()==s), 128, replace=False) for s in sorted(a.obs['sample'].unique())])
           a[np.sort(ix)].write_h5ad('pilot.h5ad', compression='gzip')
           a.write_h5ad('full.h5ad', compression='gzip')
-          Path('results/provenance.json').write_text(json.dumps({'status':'independently regenerated, NOT author annotations','source':'GSE262729','source_run':48922537048,'reference':'CCN20230722 / 20240831','mapper':'v1.5.5','method':'hierarchical, raw counts, 100 bootstrap iterations; supertype backfilled from cluster as in Allen WMB instructions','qc':'count/mitochondrial candidate filter only; no author SOLO or ribosomal QC','n_candidates':a.n_obs,'reference_gene_id_overlap':overlap},indent=2))
+          Path('results/provenance.json').write_text(json.dumps({'status':'independently regenerated, NOT author annotations','source':'GSE262729','source_run':48922537048,'reference':'CCN20230722 / 20240831','mapper':'v1.5.5','method':'hierarchical, raw counts, 100 bootstrap iterations; supertype backfilled from cluster as in Allen WMB instructions','qc':'count/mitochondrial candidate filter only; no author SOLO or ribosomal QC','chunk_size':1000,'rng_seed':11235813,'n_candidates':a.n_obs,'reference_gene_id_overlap':overlap},indent=2))
       - name: Map pilot then full mouse candidate dataset
         run: |
           set -euo pipefail
@@ -80,6 +80,8 @@ jobs:
               --precomputed_stats.path reference/precomputed_stats_ABC_revision_230821.h5 \
               --type_assignment.normalization raw \
               --type_assignment.bootstrap_iteration 100 \
+              --type_assignment.chunk_size 1000 \
+              --type_assignment.rng_seed 11235813 \
               --type_assignment.n_processors 4
             SUBSET="$subset" python - <<'PY'
           import os, json
