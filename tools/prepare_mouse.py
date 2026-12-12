@@ -192,15 +192,20 @@ def audit_author_examples(path, a, assignments):
         cell_id = original['cell_id']
         assert cell_id in a.obs_names, ('Published example absent from source candidates', cell_id)
         meta, labels = a.obs.loc[cell_id], assignments.loc[cell_id]
-        assert int(meta['library_umis']) == int(float(original['total_counts']))
         assert str(meta['sample']) == original['Sample']
-        rows.append({'cell_id': cell_id, 'source_counts_match': True,
+        source_total = int(meta['library_umis'])
+        author_total = int(float(original['total_counts']))
+        rows.append({'cell_id': cell_id, 'source_full_feature_total': source_total,
+                     'author_displayed_total': author_total, 'count_difference': source_total - author_total,
+                     'source_counts_match': source_total == author_total,
                      'levels': {level: {'author': original[level],
                                         'regenerated': str(labels[level + '_name']),
                                         'equal': original[level] == labels[level + '_name']}
                                 for level in LEVELS}})
     return {'scope': 'Only 10 displayed author notebook rows; not a representative validation set or full author annotations',
-            'provenance': examples['provenance'], 'barcodes_and_counts_match': len(rows),
+            'provenance': examples['provenance'], 'barcodes_and_samples_match': len(rows),
+            'counts_match': sum(r['source_counts_match'] for r in rows),
+            'count_scope_caveat': 'Full deposited features are retained here; author displayed totals can use a gene-filtered feature set. Differences are reported without changing the source normalization denominator.',
             'label_matches': {level: sum(r['levels'][level]['equal'] for r in rows) for level in LEVELS},
             'rows': rows}
 
