@@ -1,0 +1,74 @@
+name: Regenerate rat MapMyCells annotations
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/map-rat.yml', 'tools/map_rat.py']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ottenheimer-map-rat
+  cancel-in-progress: true
+jobs:
+  map:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: ottenheimer-vp-source-audit
+          run-id: 48922537048
+          github-token: ${{ github.token }}
+          path: source
+      - name: Install pinned Allen mapper
+        run: |
+          python -m pip install 'cell_type_mapper @ git+https://github.com/AllenInstitute/cell_type_mapper@v1.5.5' anndata pandas h5py
+          python -m pip check
+          python -c "from cell_type_mapper.cli.from_specified_markers import FromSpecifiedMarkersRunner; print('Mapper import passed')"
+          python -m pip freeze > dependencies.txt
+      - name: Download fixed Allen whole mouse brain reference
+        run: |
+          set -euo pipefail
+          mkdir -p reference results queries
+          base=https://allen-brain-cell-atlas.s3-us-west-2.amazonaws.com/mapmycells/WMB-10X/20240831
+          for file in mouse_markers_230821.json precomputed_stats_ABC_revision_230821.h5; do
+            curl --fail --location --retry 3 "$base/$file" -o "reference/$file"
+          done
+          sha256sum reference/* > results/reference.sha256
+          cp dependencies.txt results/
+      - name: Audit exact symbol mapping and preserve native rat counts
+        run: python -u tools/map_rat.py prepare
+      - name: Map stratified pilot then full rat candidates
+        run: |
+          set -euo pipefail
+          for subset in pilot full; do
+            python -u -m cell_type_mapper.cli.from_specified_markers \
+              --query_path "queries/$subset.h5ad" \
+              --extended_result_path "results/$subset.json" \
+              --csv_result_path "results/$subset.csv" \
+              --drop_level CCN20230722_SUPT \
+              --cloud_safe False \
+              --query_markers.serialized_lookup reference/mouse_markers_230821.json \
+              --precomputed_stats.path reference/precomputed_stats_ABC_revision_230821.h5 \
+              --type_assignment.normalization raw \
+              --type_assignment.bootstrap_iteration 100 \
+              --type_assignment.chunk_size 1000 \
+              --type_assignment.rng_seed 11235813 \
+              --type_assignment.n_processors 4
+            python -u tools/map_rat.py validate --subset "$subset"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: regenerated-rat-mapmycells
+          path: results/
+          if-no-files-found: warn
+          retention-days: 90
