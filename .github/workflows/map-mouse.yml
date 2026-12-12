@@ -1,0 +1,108 @@
+name: Regenerate mouse MapMyCells annotations
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/map-mouse.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ottenheimer-map-mouse
+  cancel-in-progress: false
+jobs:
+  map:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: ottenheimer-vp-source-audit
+          run-id: 48922537048
+          github-token: ${{ github.token }}
+          path: source
+      - name: Install pinned Allen mapper
+        run: |
+          python -m pip install 'cell_type_mapper @ git+https://github.com/AllenInstitute/cell_type_mapper@v1.5.5' anndata pandas h5py
+          python -m pip freeze > dependencies.txt
+      - name: Download Allen whole mouse brain reference
+        run: |
+          mkdir -p reference results
+          base=https://allen-brain-cell-atlas.s3-us-west-2.amazonaws.com/mapmycells/WMB-10X/20240831
+          for file in mouse_markers_230821.json precomputed_stats_ABC_revision_230821.h5; do
+            curl --fail --location --retry 3 "$base/$file" -o "reference/$file"
+          done
+          sha256sum reference/* > results/reference.sha256
+          cp dependencies.txt results/
+      - name: Prepare full and stratified pilot inputs
+        shell: python
+        run: |
+          import anndata as ad, h5py, json, numpy as np
+          from pathlib import Path
+          p = Path('source')
+          f = list(p.rglob('mouse-cell-called-raw.h5ad'))
+          assert len(f) == 1, f
+          a = ad.read_h5ad(f[0])
+          assert a.n_obs == 43575 and a.n_vars == 32285
+          assert a.obs_names.is_unique and a.var_names.is_unique
+          # Keep count/mitochondrial QC candidates only; not the paper's final QC.
+          a = a[a.obs.candidate_count_mt_qc.to_numpy(dtype=bool)].copy()
+          assert a.n_obs == 38971
+          with h5py.File('reference/precomputed_stats_ABC_revision_230821.h5') as h:
+              genes = set(json.loads(h['col_names'][()].decode()))
+              overlap = len(genes.intersection(a.var_names))
+              print('Reference ID overlap:', overlap, 'of', a.n_vars, flush=True)
+              assert overlap >= 10000, 'Unexpected reference ID overlap'
+          rng = np.random.default_rng(2025)
+          ix = np.concatenate([rng.choice(np.flatnonzero(a.obs['sample'].to_numpy()==s), 128, replace=False) for s in sorted(a.obs['sample'].unique())])
+          a[np.sort(ix)].write_h5ad('pilot.h5ad', compression='gzip')
+          a.write_h5ad('full.h5ad', compression='gzip')
+          Path('results/provenance.json').write_text(json.dumps({'status':'independently regenerated, NOT author annotations','source':'GSE262729','source_run':48922537048,'reference':'CCN20230722 / 20240831','mapper':'v1.5.5','method':'hierarchical, raw counts, 100 bootstrap iterations','qc':'count/mitochondrial candidate filter only; no author SOLO or ribosomal QC','n_candidates':a.n_obs,'reference_gene_id_overlap':overlap},indent=2))
+      - name: Map pilot then full mouse candidate dataset
+        run: |
+          set -euo pipefail
+          for subset in pilot full; do
+            python -u -m cell_type_mapper.cli.from_specified_markers \
+              --query_path "$subset.h5ad" \
+              --extended_result_path "results/$subset.json" \
+              --csv_result_path "results/$subset.csv" \
+              --cloud_safe False \
+              --query_markers.serialized_lookup reference/mouse_markers_230821.json \
+              --precomputed_stats.path reference/precomputed_stats_ABC_revision_230821.h5 \
+              --type_assignment.normalization raw \
+              --type_assignment.bootstrap_iteration 100 \
+              --type_assignment.n_processors 4
+            SUBSET="$subset" python - <<'PY'
+          import os, json
+          from pathlib import Path
+          import anndata as ad
+          import pandas as pd
+          subset=os.environ['SUBSET']
+          a=ad.read_h5ad(subset+'.h5ad',backed='r')
+          df=pd.read_csv('results/'+subset+'.csv',comment='#',index_col=0)
+          assert df.index.is_unique and set(df.index)==set(a.obs_names)
+          assert len(df)==a.n_obs
+          cols=['class_name','subclass_name','supertype_name','cluster_name']
+          assert set(cols).issubset(df.columns), list(df.columns)
+          assert df[cols].notna().all().all()
+          df=df.loc[a.obs_names]
+          df.to_csv('results/'+subset+'-aligned.csv')
+          counts={c:df[c].value_counts().to_dict() for c in cols}
+          Path('results/'+subset+'-summary.json').write_text(json.dumps({'n':len(df),'counts':counts},indent=2))
+          print(subset, 'barcode-aligned assignments:', len(df), flush=True)
+          print(df['subclass_name'].value_counts().head(25).to_string(), flush=True)
+          PY
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: regenerated-mouse-mapmycells
+          path: results/
+          if-no-files-found: warn
+          retention-days: 90
